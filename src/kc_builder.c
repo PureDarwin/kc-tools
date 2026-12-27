@@ -127,6 +127,8 @@ static void usage(const char *prog) {
     "Usage: %s -kernel <file> -kext <dir.kext> [...] -o <output>\n"
     "       [-prefix /System/Library/Extensions] [-kext-vmbase <hex>] [-classic]\n"
     "       [-aux-kext <dir.kext> [...] -aux-o <output> [-boot-kc <file>]]\n"
+    "       [-pageable-kcid <32 hex>] [-boot-kcid <32 hex>] [-compact-aux]\n"
+    "       [-pageable-range <hexbase>:<hexlimit>] [-symtab <file>] [-pageable-symtab <file>]\n"
     "\n"
     "  Builds a prelinked kernel Mach-O from a base kernel and kext bundles.\n"
     "  Links each kext against the kernel symbol table, applies x86_64\n"
@@ -173,7 +175,8 @@ static uint64_t kc_header_base(const uint8_t *kc, size_t size)
 // links out-of-tree kexts against the boot KC just built, into an auxiliary KC
 static int link_aux(const uint8_t *boot_kc, size_t boot_size, const char *boot_kc_path,
                     SymTable *syms, const uint8_t boot_uuid[16],
-                    const char **paths, int npaths, const char *output)
+                    const char **paths, int npaths, const char *output,
+                    uint64_t pageable_base, uint64_t pageable_limit)
 {
   if (boot_kc_path) {
     size_t have_size = 0;
@@ -232,7 +235,8 @@ static int link_aux(const uint8_t *boot_kc, size_t boot_size, const char *boot_k
 
   uint8_t *out = NULL;
   size_t out_size = 0;
-  if (auxkc_assemble(linked, (size_t)nlinked, boot_base, boot_uuid, aux_uuid, &out, &out_size) != 0) {
+  if (auxkc_assemble(linked, (size_t)nlinked, boot_base, boot_uuid, aux_uuid, &out, &out_size,
+                     pageable_base, pageable_limit) != 0) {
     fprintf(stderr, "aux: auxkc_assemble failed\n");
     return -1;
   }
@@ -257,8 +261,14 @@ int main(int argc, char *argv[]) {
   int classic = 0;
   const char *aux_paths[MAX_KEXTS];
   int num_aux_paths = 0;
+  const char *pageable_symtab = NULL;
+  const char *pageable_range = NULL;
   const char *aux_output = NULL;
   const char *boot_kc_path = NULL;
+  const char *pageable_kcid = NULL;
+  const char *boot_kcid = NULL;
+  const char *symtab_file = NULL;
+  extern int kc_skip_relayout;
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "-kernel") && i + 1 < argc) {
@@ -283,6 +293,18 @@ int main(int argc, char *argv[]) {
       aux_output = argv[++i];
     } else if (!strcmp(argv[i], "-boot-kc") && i + 1 < argc) {
       boot_kc_path = argv[++i];
+    } else if (!strcmp(argv[i], "-pageable-kcid") && i + 1 < argc) {
+      pageable_kcid = argv[++i];
+    } else if (!strcmp(argv[i], "-boot-kcid") && i + 1 < argc) {
+      boot_kcid = argv[++i];
+    } else if (!strcmp(argv[i], "-compact-aux")) {
+      kc_skip_relayout = 1;
+    } else if (!strcmp(argv[i], "-symtab") && i + 1 < argc) {
+      symtab_file = argv[++i];
+    } else if (!strcmp(argv[i], "-pageable-symtab") && i + 1 < argc) {
+      pageable_symtab = argv[++i];
+    } else if (!strcmp(argv[i], "-pageable-range") && i + 1 < argc) {
+      pageable_range = argv[++i];
     } else {
       fprintf(stderr, "unknown argument: %s\n", argv[i]);
       usage(argv[0]);
@@ -303,6 +325,33 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "Failed to build kernel symbol table\n");
     return 1;
   }
+  if (symtab_file) {
+    FILE *sf = fopen(symtab_file, "r");
+    if (!sf) { perror(symtab_file); return 1; }
+    char line[512]; int added = 0;
+    while (fgets(line, sizeof(line), sf)) {
+      char nm[400]; unsigned long long val = 0;
+      if (sscanf(line, "%399s %llx", nm, &val) == 2) {
+        if (!symtab_lookup(&ksyms, nm)) { symtab_add_named(&ksyms, nm, (uint64_t)val); added++; }
+      }
+    }
+    fclose(sf);
+    fprintf(stderr, "symtab: added %d symbols from %s (total %zu)\n", added, symtab_file, ksyms.count);
+  }
+  if (pageable_symtab) {
+    FILE *sf = fopen(pageable_symtab, "r");
+    if (!sf) { perror(pageable_symtab); return 1; }
+    char line[512]; int added = 0;
+    while (fgets(line, sizeof(line), sf)) {
+      char nm[400]; unsigned long long val = 0;
+      if (sscanf(line, "%399s %llx", nm, &val) == 2) {
+        if (!symtab_lookup(&ksyms, nm)) { symtab_add_named(&ksyms, nm, (uint64_t)val); added++; }
+      }
+    }
+    fclose(sf);
+    fprintf(stderr, "symtab: added %d pageable symbols from %s (total %zu)\n", added, pageable_symtab, ksyms.count);
+  }
+  symtab_sort(&ksyms);
 
   KextBundle kbundles[MAX_KEXTS];
   int nkexts = 0;
@@ -483,8 +532,38 @@ int main(int argc, char *argv[]) {
     return 1;
   fprintf(stderr, "wrote %s (%zu bytes)\n", output_path, out_size);
 
+  if (boot_kcid) {
+    extern uint8_t kc_boot_uuid[16];
+    extern int kc_boot_uuid_set;
+    kc_boot_uuid_set = 1;
+    for (int i = 0; i < 16; i++) {
+      unsigned int v = 0;
+      sscanf(boot_kcid + 2 * i, "%2x", &v);
+      kc_boot_uuid[i] = (uint8_t)v;
+    }
+  }
+  if (pageable_kcid) {
+    extern uint8_t kc_pageable_uuid[16];
+    extern int kc_pageable_uuid_set;
+    for (int i = 0; i < 16; i++) {
+      unsigned int v = 0;
+      sscanf(pageable_kcid + 2 * i, "%2x", &v);
+      kc_pageable_uuid[i] = (uint8_t)v;
+    }
+    kc_pageable_uuid_set = 1;
+  }
+  uint64_t pageable_base = 0, pageable_limit = 0;
+  if (pageable_range) {
+    const char *c = strchr(pageable_range, ':');
+    if (!c) { fprintf(stderr, "bad -pageable-range\n"); return 1; }
+    pageable_base = strtoull(pageable_range, NULL, 0);
+    pageable_limit = strtoull(c + 1, NULL, 0);
+  }
+  if (pageable_base || pageable_limit)
+    symtab_set_pageable(&ksyms, pageable_base, pageable_limit);
   if (aux_output && link_aux(out_data, out_size, boot_kc_path, &ksyms, boot_uuid,
-                             aux_paths, num_aux_paths, aux_output) != 0)
+                             aux_paths, num_aux_paths, aux_output,
+                             pageable_base, pageable_limit) != 0)
     return 1;
 
   free(out_data);

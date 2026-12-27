@@ -35,6 +35,7 @@
 #endif
 #define CPU_SUBTYPE_X86_64_ALL 3
 #define KC_LEVEL_PRIMARY 0
+#define KC_LEVEL_PAGEABLE 1
 #define KC_LEVEL_AUX 3
 #define KC_PTR_64_KERNEL_CACHE 8
 
@@ -238,6 +239,7 @@ static int site_cmp(const void *a, const void *b)
 static int build_fixups(uint8_t *buf, size_t size, const LinkedKext *kexts, size_t n,
                         uint64_t text_vm, uint64_t text_size, uint32_t nsegs, uint32_t text_seg,
                         uint64_t aux_end, uint64_t boot_base,
+                        uint64_t pageable_base, uint64_t pageable_limit,
                         uint8_t **out_blob, uint32_t *out_size)
 {
   size_t nsites = 0;
@@ -285,7 +287,7 @@ static int build_fixups(uint8_t *buf, size_t size, const LinkedKext *kexts, size
     page_start[p] = 0xffff;
 
   uint64_t prev = 0;
-  uint32_t open_page = UINT32_MAX, used = 0, to_aux = 0, to_boot = 0, bad = 0;
+  uint32_t open_page = UINT32_MAX, used = 0, to_aux = 0, to_boot = 0, to_pageable = 0, bad = 0;
   for (size_t i = 0; i < m; i++) {
     uint64_t vm = sites[i];
 
@@ -298,12 +300,28 @@ static int build_fixups(uint8_t *buf, size_t size, const LinkedKext *kexts, size
     // chained fixups cannot encode NULL, leave it plain
     if (v == 0)
       continue;
-    if (v < aux_end) {
+    int slot_level = 0;
+    for (size_t k = 0; k < n && !slot_level; k++)
+      for (size_t s = 0; s < kexts[k].nptr_slots; s++)
+        if (kexts[k].ptr_slots[s] == vm && kexts[k].ptr_slot_level) {
+          slot_level = kexts[k].ptr_slot_level[s];
+          break;
+        }
+    if (slot_level == KC_LEVEL_PAGEABLE && pageable_limit && v >= pageable_base && v < pageable_limit) {
+      raw = (v - pageable_base) | ((uint64_t)KC_LEVEL_PAGEABLE << 30);
+      to_pageable++;
+    } else if (v < aux_end) {
       raw = v | ((uint64_t)KC_LEVEL_AUX << 30);
       to_aux++;
     } else if (v >= boot_base && v - boot_base < (1ULL << 30)) {
       raw = (v - boot_base) | ((uint64_t)KC_LEVEL_PRIMARY << 30);
       to_boot++;
+    } else if (pageable_limit && v >= pageable_base && v < pageable_limit) {
+      /* BaseSystem/pageable KC: collection_base_pointers[1] is the pageable KC's
+       * lowest vmaddr (0 for the BaseSystem fileset), so the target is the raw
+       * low address. */
+      raw = (v - pageable_base) | ((uint64_t)KC_LEVEL_PAGEABLE << 30);
+      to_pageable++;
     } else {
       fprintf(stderr, "auxkc: pointer at 0x%llx to 0x%llx is in neither collection\n",
               (unsigned long long)vm, (unsigned long long)v);
@@ -326,8 +344,8 @@ static int build_fixups(uint8_t *buf, size_t size, const LinkedKext *kexts, size
     prev = vm;
     used++;
   }
-  fprintf(stderr, "auxkc: %u pointers chained, %u into this collection, %u into the boot KC, %u unresolvable\n",
-          used, to_aux, to_boot, bad);
+  fprintf(stderr, "auxkc: %u pointers chained, %u into this collection, %u into the boot KC, %u into the pageable KC, %u unresolvable\n",
+          used, to_aux, to_boot, to_pageable, bad);
   free(sites);
   if (bad) {
     free(blob);
@@ -367,11 +385,17 @@ static void put_seg(uint8_t **lcp, uint32_t *ncmds, const char *name, uint64_t v
   (*ncmds)++;
 }
 
+uint8_t kc_pageable_uuid[16];
+uint8_t kc_boot_uuid[16];
+int kc_boot_uuid_set;
+int kc_pageable_uuid_set;
+
 int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
                    const uint8_t boot_uuid[16], const uint8_t aux_uuid[16],
-                   uint8_t **out_data, size_t *out_size)
+                   uint8_t **out_data, size_t *out_size, uint64_t pageable_base,
+                   uint64_t pageable_limit)
 {
-  uint64_t text_vm = AUXKC_HEADER_SIZE, text_end = text_vm;
+  uint64_t text_vm = AUXKC_HEADER_SIZE, text_end = text_vm, file_end = text_vm;
 
   for (size_t i = 0; i < n; i++) {
     if (kexts[i].codeless)
@@ -385,6 +409,9 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
     }
     if (end > text_end)
       text_end = end;
+    uint64_t fend = kexts[i].load_vmaddr + ALIGN_UP(kexts[i].linked_size, PAGE);
+    if (fend > file_end)
+      file_end = fend;
   }
   text_end = ALIGN_UP(text_end, PAGE);
 
@@ -401,6 +428,13 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
     }
     plist_dict_set(d, "_PrelinkBundlePath", plist_new_string(k->bundle_path));
     if (!k->codeless) {
+      {
+        const char *exe = plist_dict_get_str(d, "CFBundleExecutable");
+        char rel[256];
+        if (!exe || !exe[0]) exe = "unknown";
+        snprintf(rel, sizeof(rel), "Contents/MacOS/%s", exe);
+        plist_dict_set(d, "_PrelinkExecutableRelativePath", plist_new_string(rel));
+      }
       plist_dict_set(d, "_PrelinkExecutableLoadAddr", plist_new_integer(k->load_vmaddr));
       plist_dict_set(d, "_PrelinkExecutableFileOffset", plist_new_integer(k->load_vmaddr));
       plist_dict_set(d, "_PrelinkExecutableSize", plist_new_integer(ALIGN_UP(k->linked_size, PAGE)));
@@ -412,14 +446,16 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
   PlistNode *root = plist_new_dict();
   plist_dict_set(root, "_PrelinkInfoDictionary", arr);
   plist_dict_set(root, "_PrelinkKCID", plist_new_data(aux_uuid, 16));
-  plist_dict_set(root, "_BootKCID", plist_new_data(boot_uuid, 16));
+  plist_dict_set(root, "_BootKCID", plist_new_data(kc_boot_uuid_set ? kc_boot_uuid : boot_uuid, 16));
+  if (kc_pageable_uuid_set)
+    plist_dict_set(root, "_PageableKCID", plist_new_data(kc_pageable_uuid, 16));
   size_t xml_len = 0;
   char *xml = plist_write_xml(root, &xml_len);
   plist_free(root);
   if (!xml)
     return -1;
 
-  uint64_t info_vm = text_end, info_size = ALIGN_UP(xml_len + 1, PAGE);
+  uint64_t info_vm = file_end, info_size = ALIGN_UP(xml_len + 1, PAGE);
   uint64_t link_vm = info_vm + info_size;
   // the fixup blob size depends only on the page count, so size it before writing pointers
   uint32_t nsegs = 4, text_seg = 1;
@@ -427,12 +463,7 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
                       2 * (ALIGN_UP(text_end - text_vm, PAGE) / PAGE);
   // the kexts' symbol tables follow the fixups in the collection's __LINKEDIT
   uint64_t kext_link_total = 0;
-  for (size_t i = 0; i < n; i++) {
-    uint64_t lo, ls;
-    if (!kexts[i].codeless && kext_linkedit(kexts[i].linked_data, &lo, &ls) == 0)
-      kext_link_total += ALIGN_UP(ls, 16);
-  }
-  uint64_t link_size = ALIGN_UP(ALIGN_UP(est_blob, 16) + kext_link_total, PAGE);
+  uint64_t link_size = ALIGN_UP(ALIGN_UP(est_blob, 16), PAGE);
   size_t total = (size_t)(link_vm + link_size);
 
   uint8_t *buf = calloc(1, total);
@@ -456,9 +487,31 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
     uint64_t lo, ls;
     if (k->codeless || kext_linkedit(buf + k->load_vmaddr, &lo, &ls) != 0 || !ls)
       continue;
-    memcpy(buf + link_cursor, buf + lo, ls);
-    move_kext_linkedit(buf + k->load_vmaddr, lo, ls, link_cursor, link_vm, link_size);
-    link_cursor += ALIGN_UP(ls, 16);
+    /* The collection-symbol section is only needed for runtime linking; this kext has no
+     * dependents, and XNU fileset kexts skip slidePrelinkedExecutable. Drop its symtab and
+     * own __LINKEDIT so the collection stays small. */
+    struct mach_header_64 *kmh = (struct mach_header_64 *)(buf + k->load_vmaddr);
+    uint8_t *lcp = (uint8_t *)kmh + sizeof(*kmh);
+    for (uint32_t c = 0; c < kmh->ncmds; c++) {
+      struct load_command *lc = (struct load_command *)lcp;
+      if (lc->cmd == LC_SYMTAB) {
+        struct symtab_command *st = (struct symtab_command *)lc;
+        st->symoff = 0; st->nsyms = 0; st->stroff = 0; st->strsize = 0;
+      } else if (lc->cmd == LC_DYSYMTAB) {
+        struct dysymtab_command *d = (struct dysymtab_command *)lc;
+        d->tocoff = d->modtaboff = d->extrefsymoff = d->indirectsymoff = 0;
+        d->extreloff = d->locreloff = 0;
+        d->ntoc = d->nmodtab = d->nextrefsyms = d->nindirectsyms = 0;
+        d->nextrel = d->nlocrel = 0;
+      } else if (lc->cmd == LC_SEGMENT_64) {
+        struct segment_command_64 *sc = (struct segment_command_64 *)lc;
+        if (!strncmp(sc->segname, "__LINKEDIT", 16)) {
+          sc->vmaddr = 0; sc->vmsize = 0; sc->fileoff = 0; sc->filesize = 0;
+        }
+      }
+      lcp += lc->cmdsize;
+    }
+    (void)lo; (void)ls;
   }
   memcpy(buf + info_vm, xml, xml_len);
   free(xml);
@@ -466,7 +519,8 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
   uint8_t *blob = NULL;
   uint32_t blob_size = 0;
   if (build_fixups(buf, total, kexts, n, text_vm, text_end - text_vm, nsegs, text_seg,
-                   text_end, boot_base, &blob, &blob_size) != 0) {
+                   text_end, boot_base, pageable_base, pageable_limit,
+                   &blob, &blob_size) != 0) {
     free(buf);
     return -1;
   }
@@ -484,7 +538,7 @@ int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
   mh->flags = MH_DYLIB_IN_CACHE;
 
   put_seg(&lcp, &ncmds, "__TEXT", 0, AUXKC_HEADER_SIZE, 0, AUXKC_HEADER_SIZE, VM_PROT_READ, NULL, 0, 0);
-  put_seg(&lcp, &ncmds, "__PRELINK_TEXT", text_vm, text_end - text_vm, text_vm, text_end - text_vm,
+  put_seg(&lcp, &ncmds, "__PRELINK_TEXT", text_vm, text_end - text_vm, text_vm, file_end - text_vm,
           VM_PROT_READ | VM_PROT_EXECUTE, NULL, 0, 0);
   put_seg(&lcp, &ncmds, "__PRELINK_INFO", info_vm, info_size, info_vm, info_size,
           VM_PROT_READ | VM_PROT_WRITE, "__info", info_vm, xml_len + 1);

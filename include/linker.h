@@ -11,6 +11,10 @@ typedef struct {
   Sym *syms;
   size_t count;
   size_t cap;
+  // BaseSystem (pageable) KC address window: symbols resolved into this range
+  // belong to cache level 1, not the primary/aux collection.
+  uint64_t pageable_base;
+  uint64_t pageable_limit;
 } SymTable;
 
 typedef struct {
@@ -29,6 +33,9 @@ typedef struct {
   // final vmaddrs of every pointer link_kext wrote, the collection chains them for the slide
   uint64_t *ptr_slots;
   size_t nptr_slots;
+  // Parallel to ptr_slots: 1 = target lives in the pageable (BaseSystem) KC
+  // (cache level 1), 0 = decide from the address (aux collection or boot KC).
+  uint8_t *ptr_slot_level;
   char *info_plist_xml;
   size_t info_plist_len;
   int codeless;   // 1 = codeless kext (Info.plist only, no executable/segments,
@@ -38,6 +45,9 @@ typedef struct {
 } LinkedKext;
 
 int symtab_build_from_macho(SymTable *st, const uint8_t *data, size_t size);
+void symtab_add_named(SymTable *st, const char *name, uint64_t addr);
+void symtab_sort(SymTable *st);
+void symtab_set_pageable(SymTable *st, uint64_t base, uint64_t limit);
 int symtab_merge_from_linked(SymTable *st, const LinkedKext *lk);
 void symtab_free(SymTable *st);
 int patch_kmod_info(LinkedKext *lk);

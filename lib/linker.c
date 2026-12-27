@@ -449,7 +449,10 @@ void symtab_free(SymTable *st) {
  * ld64 packs the file, so __bss (vmsize > filesize) leaves everything after it
  * at a lower file offset than its VA, and the KC then reads __bss as
  * __LINKEDIT's symbol table. */
+int kc_skip_relayout;
+
 static int relayout_va_consistent(uint8_t **bufp, size_t *sizep) {
+  if (kc_skip_relayout) return 0;
   MachoView mv;
   uint8_t *buf = *bufp;
 
@@ -910,6 +913,17 @@ int patch_kmod_info(LinkedKext *lk) {
   return 0;
 }
 
+void symtab_add_named(SymTable *st, const char *name, uint64_t addr) {
+  symtab_add(st, name, addr);
+}
+void symtab_set_pageable(SymTable *st, uint64_t base, uint64_t limit) {
+  st->pageable_base = base;
+  st->pageable_limit = limit;
+}
+void symtab_sort(SymTable *st) {
+  if (st->count) qsort(st->syms, st->count, sizeof(Sym), sym_cmp);
+}
+
 uint64_t symtab_lookup(const SymTable *st, const char *name) {
   size_t lo = 0, hi = st->count;
   while (lo < hi) {
@@ -984,20 +998,34 @@ static uint64_t find_defined_kmod_info(
 }
 
 // final vmaddrs of pointers link_kext wrote, the collection chains them so they slide
-typedef struct { uint64_t *v; size_t n, cap; } SlotList;
+typedef struct { uint64_t *v; uint8_t *lv; size_t n, cap; } SlotList;
 
-static void slot_add(SlotList *sl, uint64_t vm) {
+static void slot_add_level(SlotList *sl, uint64_t vm, uint8_t level) {
   if (!sl)
     return;
   if (sl->n == sl->cap) {
     size_t cap = sl->cap ? sl->cap * 2 : 256;
     uint64_t *v = realloc(sl->v, cap * sizeof(*v));
-    if (!v)
+    uint8_t *lv = realloc(sl->lv, cap * sizeof(*lv));
+    if (!v || !lv)
       return;
     sl->v = v;
+    sl->lv = lv;
     sl->cap = cap;
   }
-  sl->v[sl->n++] = vm;
+  sl->v[sl->n] = vm;
+  sl->lv[sl->n] = level;
+  sl->n++;
+}
+
+static void slot_add(SlotList *sl, uint64_t vm) {
+  slot_add_level(sl, vm, 0);
+}
+
+static uint8_t level_for_target(const SymTable *st, uint64_t target) {
+  if (st && st->pageable_limit && target >= st->pageable_base && target < st->pageable_limit)
+    return 1;
+  return 0;
 }
 
 // the file location of an original (unslid) vmaddr, or NULL outside the file
@@ -1123,7 +1151,8 @@ static int apply_chained_fixups(uint8_t *buf, size_t sl, uint8_t *cmd,
           val = (high8 << 56) | (target + load_vmaddr);
         }
         w64(loc, val);
-        slot_add(slots, vm + load_vmaddr);
+        slot_add_level(slots, vm + load_vmaddr,
+                       (raw >> 63) ? level_for_target(kernel_syms, val) : 0);
         if (!next)
           break;
         vm += next * 4;
@@ -1149,12 +1178,7 @@ static void apply_dysymtab_relocs(uint8_t *buf, size_t sl, const MachoView *mv,
                                   const SegInfo *seginfo, uint32_t nseginfo,
                                   const uint64_t *sym_addrs, uint32_t nsyms,
                                   uint64_t load_vmaddr, uint32_t *nerrs,
-                                  SlotList *slots) {
-  // x86_64 kext bundles bind call sites and count from __DATA, they link as mh_bundle instead
-  if (mv->cputype == CPU_TYPE_X86_64) {
-    fprintf(stderr, "  WARN: x86_64 MH_KEXT_BUNDLE relocations not applied\n");
-    return;
-  }
+                                  SlotList *slots, const SymTable *kernel_syms) {
   // external addresses are absolute, local ones count from the first segment
   uint64_t ext_base = 0;
   uint64_t loc_base = nseginfo ? seginfo[0].vmaddr : 0;
@@ -1177,8 +1201,9 @@ static void apply_dysymtab_relocs(uint8_t *buf, size_t sl, const MachoView *mv,
       uint8_t *loc = seg_loc(buf, sl, seginfo, nseginfo, vm, is64 ? 8 : 4);
       if (!loc)
         continue;
+      uint64_t target = 0;
       if (r.r_extern) {
-        uint64_t target = r.r_symbolnum < nsyms ? sym_addrs[r.r_symbolnum] : 0;
+        target = r.r_symbolnum < nsyms ? sym_addrs[r.r_symbolnum] : 0;
         if (!target)
           (*nerrs)++;
         wptr(loc, rptr(loc, is64) + target, is64);
@@ -1186,7 +1211,8 @@ static void apply_dysymtab_relocs(uint8_t *buf, size_t sl, const MachoView *mv,
         wptr(loc, rptr(loc, is64) + load_vmaddr, is64);
       }
       if (is64)
-        slot_add(slots, vm + load_vmaddr);
+        slot_add_level(slots, vm + load_vmaddr,
+                       r.r_extern ? level_for_target(kernel_syms, target) : 0);
     }
   }
 }
@@ -1528,7 +1554,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
 
   if (dysym && macho_hdr_filetype(&mv, buf) == MH_KEXT_BUNDLE)
     apply_dysymtab_relocs(buf, sl, &mv, dysym, seginfo, nseginfo, sym_addrs,
-                          nsyms, load_vmaddr, &nerrs, &slots);
+                          nsyms, load_vmaddr, &nerrs, &slots, kernel_syms);
 
   if (nerrs)
     fprintf(stderr, "  link_kext: %u unresolved symbols\n", nerrs);
@@ -1540,6 +1566,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
     if (apply_chained_fixups(buf, sl, chained, seginfo, nseginfo, load_vmaddr,
                              kernel_syms, trampoline, &slots) != 0) {
       free(slots.v);
+      free(slots.lv);
       free(sym_addrs);
       free(sec_refs);
       free(buf);
@@ -1560,6 +1587,9 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
     #define NOTE_SLOT(seg_ix, seg_off) \
       do { if (mv.is64 && (seg_ix) < nseginfo) \
         slot_add(&slots, seginfo[seg_ix].vmaddr + (seg_off) + load_vmaddr); } while (0)
+    #define NOTE_SLOT_LEVEL(seg_ix, seg_off, lvl) \
+      do { if (mv.is64 && (seg_ix) < nseginfo) \
+        slot_add_level(&slots, seginfo[seg_ix].vmaddr + (seg_off) + load_vmaddr, (lvl)); } while (0)
 
     // Rebase: add the slide (load_vmaddr) to each pointer slot.
     if (di->rebase_size) {
@@ -1655,7 +1685,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
       } while (0)
       #define DO_ONE_BIND() do { \
         uint8_t *loc = TARGET_LOC(seg_ix, seg_off); \
-        if (loc && symval) { wptr(loc, symval + addend, mv.is64); NOTE_SLOT(seg_ix, seg_off); } \
+        if (loc && symval) { wptr(loc, symval + addend, mv.is64); NOTE_SLOT_LEVEL(seg_ix, seg_off, level_for_target(kernel_syms, symval + addend)); } \
         seg_off += ptr_size; \
       } while (0)
       while (p < end && !done) {
@@ -1709,7 +1739,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
           uint64_t skip = read_uleb(&p, end);
           for (uint64_t k = 0; k < cnt; k++) {
             uint8_t *loc = TARGET_LOC(seg_ix, seg_off);
-            if (loc && symval) { wptr(loc, symval + addend, mv.is64); NOTE_SLOT(seg_ix, seg_off); }
+            if (loc && symval) { wptr(loc, symval + addend, mv.is64); NOTE_SLOT_LEVEL(seg_ix, seg_off, level_for_target(kernel_syms, symval + addend)); }
             seg_off += ptr_size + skip;
           }
           break;
@@ -1725,6 +1755,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
     }
     #undef TARGET_LOC
     #undef NOTE_SLOT
+    #undef NOTE_SLOT_LEVEL
   }
 
   size_t strtab_size = 0;
@@ -1739,6 +1770,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
 
   if (relayout_va_consistent(&buf, &sl) != 0) {
     free(slots.v);
+    free(slots.lv);
     free(buf);
     return -1;
   }
@@ -1748,6 +1780,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
   out->load_vmaddr = load_vmaddr;
   out->kmod_info_addr = kmod_info_addr;
   out->ptr_slots = slots.v;
+  out->ptr_slot_level = slots.lv;
   out->nptr_slots = slots.n;
   return 0;
 }

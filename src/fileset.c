@@ -529,6 +529,99 @@ split_collection_header(uint8_t **io_out, size_t *io_len, uint64_t kc_base,
   return 0;
 }
 
+/* fileset KCs already carry a __PRELINK_INFO XML (the boot-kext dictionaries).
+ * XNU reads only the first __PRELINK_INFO segment, so the XML prelink_assemble
+ * produced for the out-of-tree kexts must be merged into the existing one
+ * instead of being emitted as a second segment. */
+static const char *xml_find_array_body(const uint8_t *xml, size_t n,
+                                       const char **body_start,
+                                       const char **body_end)
+{
+  const char *key = memmem(xml, n, "<key>_PrelinkInfoDictionary</key>", 32);
+  if (!key)
+    return NULL;
+  const uint8_t *k = (const uint8_t *)key;
+  const char *a = memmem(k, (size_t)(xml + n - k), "<array>", 7);
+  if (!a)
+    return NULL;
+  const char *p = a + 7;
+  const char *limit = (const char *)xml + n;
+  int depth = 1;
+  while (p && p < limit) {
+    const char *no = memmem(p, (size_t)(limit - p), "<array>", 7);
+    const char *nc = memmem(p, (size_t)(limit - p), "</array>", 8);
+    if (!nc)
+      return NULL;
+    if (no && no < nc) {
+      depth++;
+      p = no + 7;
+    } else {
+      depth--;
+      if (depth == 0) {
+        *body_start = a + 7;
+        *body_end = nc;
+        return a + 7;
+      }
+      p = nc + 8;
+    }
+  }
+  return NULL;
+}
+
+static char *kc_merge_prelink_info_xml(const uint8_t *base_data, size_t base_size,
+                                       const struct segment_command_64 *first,
+                                       const struct segment_command_64 *second,
+                                       size_t *out_len)
+{
+  if (!first || !second)
+    return NULL;
+  const uint8_t *fxml = base_data + first->fileoff;
+  const uint8_t *sxml = base_data + second->fileoff;
+  size_t fn = first->filesize, sn = second->filesize;
+  if (fn < 32 || sn < 32 ||
+      fn > base_size - first->fileoff || sn > base_size - second->fileoff)
+    return NULL;
+  const char *f_beg, *f_end, *s_beg, *s_end;
+  if (!xml_find_array_body(fxml, fn, &f_beg, &f_end))
+    return NULL;
+  if (!xml_find_array_body(sxml, sn, &s_beg, &s_end))
+    return NULL;
+  size_t head_len  = (size_t)(f_beg - (const char *)fxml);
+  size_t body1_len = (size_t)(f_end - f_beg);
+  size_t body2_len = (size_t)(s_end - s_beg);
+  size_t tail_len  = (size_t)(fxml + fn - (const uint8_t *)f_end);
+  size_t total = head_len + body1_len + body2_len + tail_len + 1;
+  char *out = malloc(total);
+  if (!out)
+    return NULL;
+  size_t o = 0;
+  memcpy(out + o, fxml, head_len); o += head_len;
+  memcpy(out + o, f_beg, body1_len); o += body1_len;
+  memcpy(out + o, s_beg, body2_len); o += body2_len;
+  memcpy(out + o, f_end, tail_len); o += tail_len;
+  out[o] = 0;
+  /* Minify inter-tag whitespace so the merged XML fits in the original
+   * __PRELINK_INFO segment (the boot KC XML is heavily indented). */
+  size_t w = 0;
+  for (size_t r = 0; r < o; r++) {
+    char ch = out[r];
+    if ((ch == '\n' || ch == '\t' || ch == '\r' || ch == ' ') &&
+        w > 0 && out[w - 1] == '>') {
+      size_t k = r + 1;
+      while (k < o && (out[k] == '\n' || out[k] == '\t' || out[k] == '\r' || out[k] == ' '))
+        k++;
+      if (k < o && out[k] == '<') {
+        r = k - 1;
+        continue;
+      }
+    }
+    out[w++] = ch;
+  }
+  out[w] = 0;
+  *out_len = w;
+  return out;
+}
+
 int fileset_assemble(const uint8_t *kernel_data, size_t kernel_size,
                      LinkedKext *kexts, size_t num_kexts, uint64_t kc_base,
                      uint8_t **out_data, size_t *out_size)
@@ -556,6 +649,57 @@ int fileset_assemble(const uint8_t *kernel_data, size_t kernel_size,
       return -1;
     }
     base_owned = 1;
+  }
+
+  /* Merge the prelink XML for the out-of-tree kexts into the boot KC's first
+   * __PRELINK_INFO segment and remove the extra segment prelink_assemble added
+   * when the input already had one (XNU only reads the first __PRELINK_INFO). */
+  if (base_owned) {
+    struct mach_header_64 *km = (struct mach_header_64 *)base_data;
+    uint8_t *lc = (uint8_t *)km + sizeof(*km);
+    struct segment_command_64 *pi_first = NULL, *pi_last = NULL;
+    int pi_count = 0;
+    for (uint32_t i = 0; i < km->ncmds; i++) {
+      struct load_command *c = (struct load_command *)lc;
+      if (c->cmd == LC_SEGMENT_64 &&
+          !memcmp(((struct segment_command_64 *)c)->segname, "__PRELINK_INFO", 14)) {
+        if (!pi_first) pi_first = (struct segment_command_64 *)c;
+        else pi_last = (struct segment_command_64 *)c;
+        pi_count++;
+      }
+      lc += c->cmdsize;
+    }
+    if (pi_count == 2 && pi_first && pi_last) {
+      size_t merged_len = 0;
+      char *merged = kc_merge_prelink_info_xml(base_data, base_size, pi_first, pi_last, &merged_len);
+      if (!merged) {
+        fprintf(stderr, "fileset: cannot merge prelink info XML\n");
+        return -1;
+      }
+      size_t need = merged_len + 1;
+      uint64_t first_off = pi_first->fileoff;
+      uint64_t first_size = pi_first->filesize;
+      if (need > first_size) {
+        fprintf(stderr, "fileset: merged prelink XML (%zu) exceeds first __PRELINK_INFO (%llu)\n",
+                need, (unsigned long long)first_size);
+        free(merged);
+        return -1;
+      }
+      memcpy(base_data + first_off, merged, merged_len + 1);
+      free(merged);
+      if (pi_first->nsects > 0) {
+        struct section_64 *sect = (struct section_64 *)(pi_first + 1);
+        sect->size = merged_len + 1;
+      }
+      size_t lc_sz = (size_t)pi_last->cmdsize;
+      uint8_t *after = (uint8_t *)pi_last + lc_sz;
+      uint8_t *end = (uint8_t *)km + sizeof(*km) + km->sizeofcmds;
+      memmove(pi_last, after, (size_t)(end - after));
+      memset(end - lc_sz, 0, lc_sz);
+      km->ncmds -= 1;
+      km->sizeofcmds -= (uint32_t)lc_sz;
+      fprintf(stderr, "fileset: merged prelink XML into first __PRELINK_INFO (%zu bytes)\n", merged_len);
+    }
   }
 
   const struct mach_header_64 *mh = (const struct mach_header_64 *)base_data;
